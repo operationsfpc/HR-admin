@@ -1,3 +1,4 @@
+import './lib/load-env.js';
 import express from 'express';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
@@ -128,8 +129,8 @@ app.get('/api/colleges', requireAdmin, async (_req, res) => {
   try {
     res.json({ colleges: await db.listColleges() });
   } catch (e) {
-    console.error('[api /api/colleges]', e.message);
-    res.status(500).json({ error: e.message });
+    console.error('[api /api/colleges]', e.stack || e.message);
+    res.status(500).json({ error: e.message, stack: e.stack });
   }
 });
 app.post('/api/colleges', requireAdmin, async (req, res) => {
@@ -156,7 +157,7 @@ app.delete('/api/colleges/:id', requireAdmin, async (req, res) => { try { res.js
 app.get('/api/contests', requireAdmin, async (req, res) => {
   try {
     let college;
-    if (req.query.collegeId) { const c = (await db.listColleges()).find((x) => String(x.id) === String(req.query.collegeId)); college = c?.name; }
+    if (req.query.collegeId) { const c = await db.getCollege(req.query.collegeId); college = c?.name; }
     else if (req.query.college) college = String(req.query.college);
     const course = req.query.course ? String(req.query.course).trim() : undefined;
     const studyYear = req.query.studyYear ? String(req.query.studyYear).trim() : undefined;
@@ -169,7 +170,7 @@ app.get('/api/contests', requireAdmin, async (req, res) => {
 app.post('/api/contests', requireAdmin, async (req, res) => {
   try {
     const { collegeId, name, contestUrl, course, studyYear, semester, subject, copyFromContestId } = req.body || {};
-    const col = (await db.listColleges()).find((x) => String(x.id) === String(collegeId));
+    const col = await db.getCollege(collegeId);
     if (!col) return res.status(400).json({ error: 'College not found.' });
     const c = await db.addContest({
       college: col.name,
@@ -727,8 +728,7 @@ app.get('/api/export/course/:contestId', requireAdmin, async (req, res) => {
 // College-wide or filtered (Course / Year / Semester) multi-course styled workbook.
 app.get('/api/export/college/:collegeId', requireAdmin, async (req, res) => {
   try {
-    const colleges = await db.listColleges();
-    const college = colleges.find((c) => String(c.id) === String(req.params.collegeId));
+    const college = await db.getCollege(req.params.collegeId);
     if (!college) return res.status(404).json({ error: 'College not found.' });
 
     const courseFilter = req.query.course ? String(req.query.course).trim() : '';
@@ -1163,12 +1163,24 @@ app.put('/api/shared/:token/students/:id', async (req, res) => {
 
 // ---------------- College-wide share link ----------------
 // Token stored both ways in app_settings for O(1) lookup, no schema change.
+const collegeTokenCache = new Map();
 async function collegeIdForToken(token) { return token ? await db.getSetting('college_token:' + token) : null; }
+async function getCollegeByToken(token) {
+  if (!token) return null;
+  const now = Date.now();
+  const cached = collegeTokenCache.get(token);
+  if (cached && cached.expiresAt > now) return cached.college;
+  const id = await collegeIdForToken(token);
+  if (!id) return null;
+  const college = await db.getCollege(id);
+  if (college) collegeTokenCache.set(token, { id, college, expiresAt: now + 5 * 60 * 1000 });
+  return college;
+}
+
 app.post('/api/colleges/:id/share', requireAdmin, async (req, res) => {
   try {
     const id = String(req.params.id);
-    const colleges = await db.listColleges();
-    const college = colleges.find((c) => String(c.id) === id);
+    const college = await db.getCollege(id);
     if (!college) return res.status(404).json({ error: 'College not found.' });
     let token = await db.getSetting('college_share:' + id);
     if (!token) {
@@ -1182,10 +1194,8 @@ app.post('/api/colleges/:id/share', requireAdmin, async (req, res) => {
 // Contests in a college for a share token.
 app.get('/api/college/:token/contests', async (req, res) => {
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
-    if (!college) return res.status(404).json({ error: 'College not found.' });
+    const college = await getCollegeByToken(req.params.token);
+    if (!college) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
     const contests = (await db.listContests(college.name)).map((c) => ({
       id: c.id, name: c.name,
       course: c.course || '', studyYear: c.studyYear || '',
@@ -1198,38 +1208,32 @@ app.get('/api/college/:token/contests', async (req, res) => {
 // One contest's data via the college token (contest must belong to the college).
 app.get('/api/college/:token/contest/:contestId', async (req, res) => {
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
+    const college = await getCollegeByToken(req.params.token);
+    if (!college) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
     const contest = await db.getContest(req.params.contestId);
-    if (!college || !contest || contest.college !== college.name) return res.status(404).json({ error: 'Course not found for this link.' });
+    if (!contest || contest.college !== college.name) return res.status(404).json({ error: 'Course not found for this link.' });
     res.json(await contestSharePayload(contest));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.get('/api/college/:token/attendance', async (req, res) => {
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) return res.status(404).json({ error: 'Invalid link.' });
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
+    const college = await getCollegeByToken(req.params.token);
     res.json(await collegeAttendance(college ? college.name : ''));
   } catch (e) { res.status(200).json({ error: e.message, sheets: [] }); }
 });
 app.get('/api/college/:token/facets', async (req, res) => {
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
-    if (!college) return res.status(404).json({ error: 'College not found.' });
+    const college = await getCollegeByToken(req.params.token);
+    if (!college) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
     res.json(await db.getStudentFacets(college.name));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.get('/api/college/:token/export/course/:contestId', async (req, res) => {
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
+    const college = await getCollegeByToken(req.params.token);
+    if (!college) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
     const contest = await db.getContest(req.params.contestId);
-    if (!college || !contest || contest.college !== college.name) return res.status(404).json({ error: 'Course not found.' });
+    if (!contest || contest.college !== college.name) return res.status(404).json({ error: 'Course not found.' });
     const data = await loadCourseExportData(contest);
     const { campus = '', department = '', section = '', year = '', q = '' } = req.query;
     const ql = String(q).trim().toLowerCase();
@@ -1250,9 +1254,7 @@ app.get('/api/college/:token/export/course/:contestId', async (req, res) => {
 });
 app.get('/api/college/:token/export/college', async (req, res) => {
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
+    const college = await getCollegeByToken(req.params.token);
     if (!college) return res.status(404).json({ error: 'College not found.' });
     const courseFilter = req.query.course ? String(req.query.course).trim() : '';
     const studyYearFilter = req.query.studyYear ? String(req.query.studyYear).trim() : '';
@@ -1285,11 +1287,10 @@ app.get('/api/college/:token/export/college', async (req, res) => {
 });
 app.get('/api/college/:token/export/student/:studentId', async (req, res) => {
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
+    const college = await getCollegeByToken(req.params.token);
+    if (!college) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
     const student = await db.getStudent(req.params.studentId);
-    if (!college || !student || student.college !== college.name) return res.status(404).json({ error: 'Student not found.' });
+    if (!student || student.college !== college.name) return res.status(404).json({ error: 'Student not found.' });
     const contests = await db.listContestsForStudent(student.college, student.usernameKey || student.hrUsername);
     const coursesData = [];
     for (const ct of contests) coursesData.push(await loadCourseExportData(ct));
@@ -1306,10 +1307,8 @@ app.get('/api/college/:token/sync-stream', async (req, res) => {
   const send = (ev, d) => res.write(`event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`);
   let aborted = false; req.on('close', () => { aborted = true; });
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) { send('failed', { error: 'This link is invalid or was revoked.' }); return res.end(); }
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
-    if (!college) { send('failed', { error: 'College not found.' }); return res.end(); }
+    const college = await getCollegeByToken(req.params.token);
+    if (!college) { send('failed', { error: 'College not found or link revoked.' }); return res.end(); }
     const session = await getEnvHrSession();
 
     const { contestId } = req.query;
@@ -1345,10 +1344,8 @@ app.get('/api/college/:token/sync-stream', async (req, res) => {
 
 app.post('/api/college/:token/students', async (req, res) => {
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
-    if (!college) return res.status(404).json({ error: 'College not found.' });
+    const college = await getCollegeByToken(req.params.token);
+    if (!college) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
 
     const { contestId } = req.body || {};
     const rawStudents = Array.isArray(req.body?.students)
@@ -1408,10 +1405,8 @@ app.post('/api/college/:token/students', async (req, res) => {
 
 app.put('/api/college/:token/students/:id', async (req, res) => {
   try {
-    const id = await collegeIdForToken(req.params.token);
-    if (!id) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
-    const college = (await db.listColleges()).find((c) => String(c.id) === String(id));
-    if (!college) return res.status(404).json({ error: 'College not found.' });
+    const college = await getCollegeByToken(req.params.token);
+    if (!college) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
     const cur = await db.getStudent(req.params.id);
     if (!cur || cur.college !== college.name) return res.status(403).json({ error: 'Student not found in this college.' });
     const updated = await db.updateStudent(req.params.id, { ...req.body, college: college.name });

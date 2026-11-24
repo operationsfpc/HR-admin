@@ -191,6 +191,8 @@ document.querySelectorAll('#tabs .tab').forEach((b) => b.addEventListener('click
   document.querySelectorAll('#tabs .tab').forEach((x) => x.classList.toggle('active', x === b));
   document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'panel-' + b.dataset.tab));
   if (b.dataset.tab === 'attendance') loadAttendance();
+  if (b.dataset.tab === 'upload') loadUploadContests();
+  if (b.dataset.tab === 'college-contests') loadCollegeContests();
 }));
 
 // ---------- Attendance (Google Sheet, per college, all tabs) ----------
@@ -309,7 +311,6 @@ async function loadColleges() {
   colleges = (await api('/api/colleges')).colleges || [];
   renderCollegesTable();
   fillCollegeSelect($('dash-college')); fillCollegeSelect($('up-college')); fillCollegeSelect($('t-college')); fillCollegeSelect($('cc-college'));
-  loadUploadContests(); loadCollegeContests();
   if (!selectedCollegeId && colleges[0]) selectedCollegeId = String(colleges[0].id);
   if (selectedCollegeId) { $('dash-college').value = selectedCollegeId; await loadDashContests(); }
 }
@@ -1187,19 +1188,24 @@ function revalidateDashboard(id) {
   }).catch(() => { /* keep showing cached data */ });
 }
 
-// Warm the cache for the other contests of the current college, one at a time
-// so we don't flood the network while the user is reading.
+// Warm the cache gently for at most 3 sibling contests only when the browser is idle.
 let prefetching = false;
-async function prefetchSiblingContests() {
-  if (prefetching) return;
-  prefetching = true;
-  try {
-    for (const c of dashContests) {
-      const id = String(c.id);
-      if (dashCache.has(id) || id === String(selectedContestId)) continue;
-      try { dashCache.set(id, await api('/api/contest-dashboard/' + id)); } catch { /* ignore */ }
-    }
-  } finally { prefetching = false; }
+function prefetchSiblingContests() {
+  if (prefetching || typeof window === 'undefined') return;
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 2000));
+  idle(async () => {
+    if (prefetching) return;
+    prefetching = true;
+    try {
+      let count = 0;
+      for (const c of dashContests) {
+        if (count >= 3) break;
+        const id = String(c.id);
+        if (dashCache.has(id) || id === String(selectedContestId)) continue;
+        try { dashCache.set(id, await api('/api/contest-dashboard/' + id)); count++; } catch { /* ignore */ }
+      }
+    } finally { prefetching = false; }
+  });
 }
 
 const CAT_LABELS = { inclass: 'In-class', postclass: 'Post-class', challenges: 'Challenges' };
