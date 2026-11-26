@@ -100,15 +100,39 @@ function verifyAdminToken(token) {
 
 const adminTokens = new Set();
 const hrSessions = new Map(); // hr login sessions for scraping: token -> {jar,csrfToken}
+const loginAttempts = new Map(); // ip -> { count, lockedUntil }
+
+function isValidTextName(val) {
+  if (typeof val !== 'string') return true;
+  const s = val.trim();
+  if (s.length > 255) return false;
+  if (/\.onion\b|\bhttps?:\/\/|\bwww\./i.test(s)) return false;
+  return true;
+}
 
 app.post('/api/admin/login', (req, res) => {
+  const ip = req.ip || req.connection?.remoteAddress || 'unknown';
+  const now = Date.now();
+  const attempt = loginAttempts.get(ip) || { count: 0, lockedUntil: 0 };
+  if (attempt.lockedUntil > now) {
+    const waitSec = Math.ceil((attempt.lockedUntil - now) / 1000);
+    return res.status(429).json({ error: `Too many failed login attempts. Please wait ${waitSec}s.` });
+  }
+
   const { username, password } = req.body || {};
   const user = (username || ADMIN_USER).trim();
   if (user === ADMIN_USER && password === ADMIN_PASS) {
+    loginAttempts.delete(ip);
     const token = generateAdminToken();
     adminTokens.add(token);
     return res.json({ ok: true, token, defaultCreds: ADMIN_USER === 'admin' && ADMIN_PASS === 'admin' });
   }
+
+  attempt.count = (attempt.count || 0) + 1;
+  if (attempt.count >= 5) {
+    attempt.lockedUntil = now + 15 * 60 * 1000; // 15 minute lock
+  }
+  loginAttempts.set(ip, attempt);
   res.status(401).json({ error: 'Invalid admin username or password.' });
 });
 app.get('/api/admin/verify', (req, res) => {
@@ -136,6 +160,9 @@ app.get('/api/colleges', requireAdmin, async (_req, res) => {
 app.post('/api/colleges', requireAdmin, async (req, res) => {
   try {
     const { name, accessCode, contestUrl } = req.body || {};
+    if (!name || !isValidTextName(name)) {
+      return res.status(400).json({ error: 'Invalid college name.' });
+    }
     const c = await db.addCollege({ name, accessCode: accessCode || '', contestUrl: contestUrl || '', slug: slugFromUrl(contestUrl) });
     res.json({ ok: true, college: c });
   } catch (e) { res.status(400).json({ error: e.message }); }
@@ -170,6 +197,9 @@ app.get('/api/contests', requireAdmin, async (req, res) => {
 app.post('/api/contests', requireAdmin, async (req, res) => {
   try {
     const { collegeId, name, contestUrl, course, studyYear, semester, subject, copyFromContestId } = req.body || {};
+    if (!isValidTextName(name) || !isValidTextName(course) || !isValidTextName(studyYear) || !isValidTextName(semester) || !isValidTextName(subject)) {
+      return res.status(400).json({ error: 'Invalid contest field value.' });
+    }
     const col = await db.getCollege(collegeId);
     if (!col) return res.status(400).json({ error: 'College not found.' });
     const c = await db.addContest({
@@ -195,6 +225,9 @@ app.post('/api/contests', requireAdmin, async (req, res) => {
 app.put('/api/contests/:id', requireAdmin, async (req, res) => {
   try {
     const { name, contestUrl, course, studyYear, semester, subject, isArchived, force } = req.body || {};
+    if (!isValidTextName(name) || !isValidTextName(course) || !isValidTextName(studyYear) || !isValidTextName(semester) || !isValidTextName(subject)) {
+      return res.status(400).json({ error: 'Invalid contest field value.' });
+    }
     const cur = await db.getContest(req.params.id);
     if (!cur) return res.status(404).json({ error: 'Course not found.' });
     const fields = {};
