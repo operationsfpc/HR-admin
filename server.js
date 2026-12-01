@@ -764,11 +764,36 @@ function sendXlsx(res, buf, filename) {
 // A college workbook pins the single Node process for seconds, so concurrent
 // clicks for the same scope share one build instead of queueing behind each other.
 const exportFlights = new Map();
+// ExcelJS is CPU-bound, so running several builds at once only multiplies the freeze
+// and the peak memory. One build at a time, short queue, then a fast refusal.
+const EXPORT_MAX_WAITING = Number(process.env.EXPORT_MAX_WAITING) || 3;
+let exportBusy = false;
+const exportWaiters = [];
+function releaseExportSlot() {
+  const next = exportWaiters.shift();
+  if (next) next(); else exportBusy = false;
+}
+async function exportSlot() {
+  if (exportBusy) {
+    if (exportWaiters.length >= EXPORT_MAX_WAITING) {
+      const err = new Error(`An export is already running and ${exportWaiters.length} more are queued. Try again in a minute, or export one course/semester at a time.`);
+      err.status = 429;
+      throw err;
+    }
+    await new Promise((resolve) => exportWaiters.push(resolve));
+    return releaseExportSlot;
+  }
+  exportBusy = true;
+  return releaseExportSlot;
+}
 async function sharedExport(key, build) {
   const running = exportFlights.get(key);
   if (running) return running;
   const p = (async () => {
-    try { return await build(); } finally { exportFlights.delete(key); }
+    try {
+      const release = await exportSlot();
+      try { return await build(); } finally { release(); }
+    } finally { exportFlights.delete(key); }
   })();
   exportFlights.set(key, p);
   return p;
@@ -870,11 +895,11 @@ app.get('/api/export/student/:studentId', requireAdmin, async (req, res) => {
     if (!student) return res.status(404).json({ error: 'Student not found.' });
     const contests = await db.listContestsForStudent(student.college, student.usernameKey || student.hrUsername);
     const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
-    const buf = await buildStudentWorkbook({
+    const buf = await sharedExport(`student:${req.params.studentId}`, () => buildStudentWorkbook({
       student,
       coursesData,
       shareOrigin: requestOrigin(req),
-    });
+    }));
     const who = student.registerNo ? `${student.name}_${student.registerNo}` : (student.name || student.hrUsername);
     sendXlsx(res, buf, `${who}_Progress_Report`);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1165,7 +1190,7 @@ app.get('/api/shared/:token/export/student/:studentId', async (req, res) => {
     const student = await db.getStudent(req.params.studentId);
     if (!student || student.college !== contest.college) return res.status(404).json({ error: 'Student not found.' });
     const coursesData = [await loadCourseExportData(contest)];
-    const buf = await buildStudentWorkbook({ student, coursesData, shareOrigin: requestOrigin(req) });
+    const buf = await sharedExport(`student:${req.params.studentId}`, () => buildStudentWorkbook({ student, coursesData, shareOrigin: requestOrigin(req) }));
     const who = student.registerNo ? `${student.name}_${student.registerNo}` : (student.name || student.hrUsername);
     sendXlsx(res, buf, `${who}_Progress_Report`);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1385,7 +1410,7 @@ app.get('/api/college/:token/export/student/:studentId', async (req, res) => {
     if (!student || student.college !== college.name) return res.status(404).json({ error: 'Student not found.' });
     const contests = await db.listContestsForStudent(student.college, student.usernameKey || student.hrUsername);
     const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
-    const buf = await buildStudentWorkbook({ student, coursesData, shareOrigin: requestOrigin(req) });
+    const buf = await sharedExport(`student:${req.params.studentId}`, () => buildStudentWorkbook({ student, coursesData, shareOrigin: requestOrigin(req) }));
     const who = student.registerNo ? `${student.name}_${student.registerNo}` : (student.name || student.hrUsername);
     sendXlsx(res, buf, `${who}_Progress_Report`);
   } catch (e) { res.status(500).json({ error: e.message }); }
