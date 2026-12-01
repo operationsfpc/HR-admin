@@ -135,20 +135,25 @@ async function adminLogin() {
     adminToken = d.token; localStorage.setItem('hradmin_token', adminToken);
     enterApp();
     if (d.defaultCreds) setStatus($('dash-status'), 'Using default admin/admin — set ADMIN_USER & ADMIN_PASS env vars to secure this.', 'info');
-  } catch (e) { setStatus($('admin-login-status'), e.message, 'err'); }
+  } catch (e) {
+    const busy = e.status === 503 || e.status === 504 || (!e.status && e.name === 'TypeError');
+    setStatus($('admin-login-status'), busy ? 'The server is busy finishing a report and did not answer. Wait about 30 seconds, then sign in again.' : e.message, 'err');
+  }
 }
 function logout() { adminToken = ''; localStorage.removeItem('hradmin_token'); $('app').classList.add('hidden'); $('login-screen').classList.remove('hidden'); }
 $('logout-btn').addEventListener('click', logout);
 
 async function enterApp() {
+  $('login-screen').classList.add('hidden');
+  $('app').classList.remove('hidden');
   try {
-    $('login-screen').classList.add('hidden');
-    $('app').classList.remove('hidden');
     await loadColleges();
-    await Promise.allSettled([loadAutoSyncStatus(), loadSharedTabs(), loadHrStatus()]);
   } catch (e) {
-    logout();
+    // A real 401 already logged out inside api(). Anything else is the server being
+    // busy or unreachable, and must not throw away a token that is valid for 30 days.
+    setStatus($('dash-status'), `${e.message} Could not load your colleges — the server may be finishing an export. Wait a moment and reload.`, 'err');
   }
+  await Promise.allSettled([loadAutoSyncStatus(), loadSharedTabs(), loadHrStatus()]);
 }
 async function loadHrStatus() {
   try {
@@ -2279,4 +2284,4 @@ function syncAll() {
 }
 
 // ---------- Boot ----------
-if (adminToken) enterApp().catch(logout); else { $('login-screen').classList.remove('hidden'); }
+if (adminToken) enterApp().catch(() => {}); else { $('login-screen').classList.remove('hidden'); }
