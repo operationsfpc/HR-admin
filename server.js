@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { login, createJar, parseContestSlug, fetchAllLeaderboard, buildMatrix } from './lib/hackerrank.js';
+import { login, createJar, parseContestSlug, normalizeContestUrl, fetchAllLeaderboard, buildMatrix } from './lib/hackerrank.js';
 import { buildMockDashboard } from './lib/mock.js';
 import { buildCourseWorkbook, buildCollegeWorkbook, buildStudentWorkbook } from './lib/excel-export.js';
 import * as db from './lib/db.js';
@@ -31,7 +31,9 @@ app.use((req, res, next) => {
   res.json = (body) => {
     let buf; try { buf = Buffer.from(JSON.stringify(body)); } catch { return _json(body); }
     if (buf.length < 1024) { res.setHeader('Content-Type', 'application/json; charset=utf-8'); return res.send(buf); }
-    zlib.gzip(buf, (err, zipped) => {
+    // Level 1: scrape JSON is hundreds of MB/s of text and higher levels cost
+    // seconds of CPU per request for a few percent of extra ratio.
+    zlib.gzip(buf, { level: 1 }, (err, zipped) => {
       if (err) { res.setHeader('Content-Type', 'application/json; charset=utf-8'); return res.send(buf); }
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Encoding', 'gzip');
@@ -49,26 +51,62 @@ app.use(express.static(path.join(__dirname, 'public')));
 // In-memory cache for the heavy scrape reads (latest snapshot + daily series),
 // keyed by slug. Invalidated whenever a new scrape is saved. This avoids
 // re-pulling multi-MB payloads from Supabase on every page load.
+// Snapshots run 1-40 MB each, so the cache is bounded to keep a long-lived
+// process from holding every college's payload at once.
 const scrapeCache = new Map();
+const scrapeInFlight = new Map();
+const SCRAPE_CACHE_MAX = 24;
+function cacheScrape(key, value) {
+  if (scrapeCache.size >= SCRAPE_CACHE_MAX) scrapeCache.delete(scrapeCache.keys().next().value);
+  scrapeCache.set(key, value);
+}
+// Concurrent misses for the same slug would each pull a multi-MB snapshot, so
+// waiters share one read.
+async function once(key, load) {
+  if (scrapeCache.has(key)) return scrapeCache.get(key);
+  if (scrapeInFlight.has(key)) return scrapeInFlight.get(key);
+  const p = (async () => {
+    try { const v = await load(); cacheScrape(key, v); return v; }
+    finally { scrapeInFlight.delete(key); }
+  })();
+  scrapeInFlight.set(key, p);
+  return p;
+}
 async function cachedLatestScrape(slug) {
   if (!slug) return null;
-  const k = 'latest:' + slug;
-  if (scrapeCache.has(k)) return scrapeCache.get(k);
-  const v = await db.getLatestScrape(slug); scrapeCache.set(k, v); return v;
+  return once('latest:' + slug, () => db.getLatestScrape(slug));
 }
 async function cachedScrapeSeries(slug) {
   if (!slug) return [];
-  const k = 'series:' + slug;
-  if (scrapeCache.has(k)) return scrapeCache.get(k);
-  const v = await db.getScrapeSeries(slug); scrapeCache.set(k, v); return v;
+  return once('series:' + slug, () => db.getScrapeSeries(slug));
 }
 function invalidateScrapeCache(slug) { scrapeCache.delete('latest:' + slug); scrapeCache.delete('series:' + slug); }
-// Trim old scrapes for a course after each save (keep latest-per-day, last 20 days).
-// Fire-and-forget; a prune failure must never break a sync. Works for sync + async backends.
+// Trim old scrapes for a course after each save (keep latest-per-day, last N days).
+// Trends come from the permanent hc_daily_progress table, so raw snapshots only
+// need to cover the recent window. Fire-and-forget; a prune failure must never
+// break a sync.
+const SCRAPE_KEEP_DAYS = Number(process.env.SCRAPE_KEEP_DAYS) || 7;
+const SCRAPE_KEEP_KB = Number(process.env.SCRAPE_KEEP_KB) || 5120;
 function pruneScrapesFor(slug) {
-  Promise.resolve(db.pruneScrapes(slug, 20))
+  Promise.resolve(db.pruneScrapes(slug, SCRAPE_KEEP_DAYS, SCRAPE_KEEP_KB))
     .then((r) => { if (r && r.deleted) console.log(`[prune] ${slug}: removed ${r.deleted} old scrape(s)`); })
     .catch((e) => console.warn('[prune] failed for', slug, e.message));
+}
+
+// Runs `fn` over `items` with at most `limit` in flight, preserving order and
+// propagating the first rejection. Bulk course reads used to be sequential,
+// which turned a 20-college export into 100 serial round trips.
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const runners = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(runners);
+  return out;
 }
 
 // ---------------- Admin auth (stateless HMAC-signed tokens) ----------------
@@ -163,7 +201,7 @@ app.post('/api/colleges', requireAdmin, async (req, res) => {
     if (!name || !isValidTextName(name)) {
       return res.status(400).json({ error: 'Invalid college name.' });
     }
-    const c = await db.addCollege({ name, accessCode: accessCode || '', contestUrl: contestUrl || '', slug: slugFromUrl(contestUrl) });
+    const c = await db.addCollege({ name, accessCode: accessCode || '', contestUrl: normalizeContestUrl(contestUrl), slug: slugFromUrl(contestUrl) });
     res.json({ ok: true, college: c });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -172,7 +210,7 @@ app.put('/api/colleges/:id', requireAdmin, async (req, res) => {
     const { accessCode, contestUrl } = req.body || {};
     const fields = {};
     if (accessCode !== undefined) fields.accessCode = accessCode;
-    if (contestUrl !== undefined) { fields.contestUrl = contestUrl; fields.slug = slugFromUrl(contestUrl); }
+    if (contestUrl !== undefined) { fields.contestUrl = normalizeContestUrl(contestUrl); fields.slug = slugFromUrl(contestUrl); }
     const c = await db.updateCollege(req.params.id, fields);
     if (!c) return res.status(404).json({ error: 'College not found.' });
     res.json({ ok: true });
@@ -205,7 +243,7 @@ app.post('/api/contests', requireAdmin, async (req, res) => {
     const c = await db.addContest({
       college: col.name,
       name: name || '',
-      contestUrl: contestUrl || '',
+      contestUrl: normalizeContestUrl(contestUrl),
       slug: slugFromUrl(contestUrl),
       course: course || '',
       studyYear: studyYear || '',
@@ -238,7 +276,8 @@ app.put('/api/contests/:id', requireAdmin, async (req, res) => {
     if (subject !== undefined) fields.subject = subject;
     if (isArchived !== undefined) fields.isArchived = !!isArchived;
     if (contestUrl !== undefined) {
-      const nextSlug = slugFromUrl(contestUrl);
+      const url = normalizeContestUrl(contestUrl);
+      const nextSlug = slugFromUrl(url);
       if (cur.slug && nextSlug !== cur.slug && !force && (await db.hasScrapeData(cur.slug))) {
         return res.status(409).json({
           code: 'PROGRESS_EXISTS',
@@ -246,7 +285,7 @@ app.put('/api/contests/:id', requireAdmin, async (req, res) => {
           error: `This course already has saved progress for "${cur.slug}". To keep old progress intact, add a new entry under the new semester instead of overwriting this link.`,
         });
       }
-      fields.contestUrl = contestUrl;
+      fields.contestUrl = url;
       fields.slug = nextSlug;
     }
     const c = await db.updateContest(req.params.id, fields);
@@ -778,11 +817,7 @@ app.get('/api/export/college/:collegeId', requireAdmin, async (req, res) => {
       }),
     ]);
 
-    const coursesData = [];
-    for (const ct of contests) {
-      coursesData.push(await loadCourseExportData(ct));
-    }
-
+    const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
     const scopeParts = [courseFilter, studyYearFilter, semesterFilter].filter(Boolean);
     const scopeHeading = scopeParts.length ? scopeParts.join(' · ') : 'All Courses & Semesters';
     const origin = requestOrigin(req);
@@ -806,10 +841,7 @@ app.get('/api/export/student/:studentId', requireAdmin, async (req, res) => {
     const student = await db.getStudent(req.params.studentId);
     if (!student) return res.status(404).json({ error: 'Student not found.' });
     const contests = await db.listContestsForStudent(student.college, student.usernameKey || student.hrUsername);
-    const coursesData = [];
-    for (const ct of contests) {
-      coursesData.push(await loadCourseExportData(ct));
-    }
+    const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
     const buf = await buildStudentWorkbook({
       student,
       coursesData,
@@ -1301,8 +1333,7 @@ app.get('/api/college/:token/export/college', async (req, res) => {
         includeArchived: true,
       }),
     ]);
-    const coursesData = [];
-    for (const ct of contests) coursesData.push(await loadCourseExportData(ct));
+    const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
     const scopeParts = [courseFilter, studyYearFilter, semesterFilter].filter(Boolean);
     const scopeHeading = scopeParts.length ? scopeParts.join(' · ') : 'All Courses & Semesters';
     const origin = requestOrigin(req);
@@ -1325,8 +1356,7 @@ app.get('/api/college/:token/export/student/:studentId', async (req, res) => {
     const student = await db.getStudent(req.params.studentId);
     if (!student || student.college !== college.name) return res.status(404).json({ error: 'Student not found.' });
     const contests = await db.listContestsForStudent(student.college, student.usernameKey || student.hrUsername);
-    const coursesData = [];
-    for (const ct of contests) coursesData.push(await loadCourseExportData(ct));
+    const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
     const buf = await buildStudentWorkbook({ student, coursesData, shareOrigin: requestOrigin(req) });
     const who = student.registerNo ? `${student.name}_${student.registerNo}` : (student.name || student.hrUsername);
     sendXlsx(res, buf, `${who}_Progress_Report`);
@@ -1454,17 +1484,48 @@ app.get(['/student', '/student/'], (_req, res) => res.sendFile(path.join(__dirna
 app.get(['/admin', '/admin/'], (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
 // ---------------- Automatic sync (scheduled) ----------------
-const autoState = { lastRun: null, lastResult: null, running: false };
+const autoState = { lastRun: null, lastResult: null, running: false, pending: 0, total: 0 };
+const AUTO_SYNC_CONCURRENCY = Number(process.env.AUTO_SYNC_CONCURRENCY) || 4;
+// Serverless hosts kill the function mid-run, so a sync takes a bounded slice of
+// the queue and stores where it stopped. Repeated cron hits drain the whole list.
+// A persistent host (Hostinger, local) has no wall, so it syncs everything at once.
+const SERVERLESS = !!process.env.VERCEL;
+const AUTO_SYNC_BATCH = process.env.AUTO_SYNC_BATCH !== undefined ? Number(process.env.AUTO_SYNC_BATCH) : (SERVERLESS ? 20 : 0);
+const AUTO_SYNC_BUDGET_S = process.env.AUTO_SYNC_BUDGET_S !== undefined ? Number(process.env.AUTO_SYNC_BUDGET_S) : (SERVERLESS ? 240 : 0);
+const SYNC_CURSOR_KEY = 'auto_sync_cursor';
+
+// The cursor only exists on the Postgres backend; SQLite falls back to a fresh
+// pass every run, which is fine for the local mock instance.
+const hasCursorStore = () => typeof db.getSetting === 'function' && typeof db.setSetting === 'function';
+
 async function autoSyncAll() {
   if (autoState.running) return;
   autoState.running = true;
+  const startedAt = Date.now();
   try {
     const session = await getEnvHrSession();
     const contests = (await db.listContests(undefined, { includeArchived: false })).filter((c) => c.slug);
+    const day = nowInTz().date;
+    let cursor = { day, total: contests.length, index: 0 };
+    try {
+      const raw = hasCursorStore() ? await db.getSetting(SYNC_CURSOR_KEY) : null;
+      const prev = raw ? JSON.parse(raw) : null;
+      if (prev && prev.day === day && prev.total === contests.length) cursor = prev;
+    } catch { /* stale/corrupt cursor restarts the pass */ }
+    const batch = AUTO_SYNC_BATCH > 0 ? contests.slice(cursor.index, cursor.index + AUTO_SYNC_BATCH) : contests;
+    autoState.total = contests.length;
+    autoState.pending = contests.length - cursor.index;
     let ok = 0; const errs = [];
-    for (const c of contests) { try { await scrapeAndSave(session, c); ok++; } catch (e) { errs.push(`${c.slug}: ${e.message}`); } }
+    await mapLimit(batch, AUTO_SYNC_CONCURRENCY, async (c) => {
+      if (AUTO_SYNC_BUDGET_S > 0 && (Date.now() - startedAt) / 1000 > AUTO_SYNC_BUDGET_S) return;
+      try { await scrapeAndSave(session, c); ok++; } catch (e) { errs.push(`${c.slug}: ${e.message}`); }
+    });
+    let nextIndex = cursor.index + ok + errs.length;
+    if (nextIndex >= contests.length) nextIndex = 0;
+    if (hasCursorStore()) await db.setSetting(SYNC_CURSOR_KEY, JSON.stringify({ day, total: contests.length, index: nextIndex }));
+    autoState.pending = contests.length - nextIndex;
     autoState.lastRun = new Date().toISOString();
-    autoState.lastResult = `${ok}/${contests.length} courses synced${errs.length ? ' · ' + errs.length + ' failed' : ''}`;
+    autoState.lastResult = `${ok}/${batch.length} courses synced${nextIndex ? ` · ${contests.length - nextIndex} queued for next run` : ''}${errs.length ? ' · ' + errs.length + ' failed: ' + errs.slice(0, 3).join('; ') : ''}`;
     console.log('[auto-sync]', autoState.lastResult);
   } catch (e) {
     autoState.lastRun = new Date().toISOString();
@@ -1472,7 +1533,7 @@ async function autoSyncAll() {
     console.warn('[auto-sync] failed:', e.message);
   } finally { autoState.running = false; }
 }
-app.get('/api/auto-sync/status', requireAdmin, (_req, res) => res.json({ enabled: AUTO_SYNC, times: AUTO_TIMES, tz: AUTO_TZ, hasCreds: MOCK || !!(HR_EMAIL && HR_PASS), lastRun: autoState.lastRun, lastResult: autoState.lastResult, running: autoState.running }));
+app.get('/api/auto-sync/status', requireAdmin, (_req, res) => res.json({ enabled: AUTO_SYNC, times: AUTO_TIMES, tz: AUTO_TZ, hasCreds: MOCK || !!(HR_EMAIL && HR_PASS), lastRun: autoState.lastRun, lastResult: autoState.lastResult, running: autoState.running, pending: autoState.pending, total: autoState.total }));
 app.post('/api/auto-sync/run', requireAdmin, (_req, res) => { autoSyncAll(); res.json({ ok: true }); });
 // Keyed trigger for an EXTERNAL scheduler (cron-job.org, Render Cron, GitHub
 // Actions) — reliable on hosts whose in-process timers don't fire (e.g. Render
