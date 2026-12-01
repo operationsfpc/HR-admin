@@ -155,14 +155,24 @@ async function boot() {
   } catch (e) { $('view-status').textContent = e.message; $('view-status').className = 'status err'; }
 }
 async function loadCollegeContest(contestId) {
-  currentContestId = String(contestId);
+  const reqId = String(contestId);
+  currentContestId = reqId;
+  dashData = null; dashTopics = {}; dashCats = {}; roster = []; dailyData = null;
+  ['summary', 'topic-analysis-card', 'completion-card', 'category-card', 'topic-cat-card'].forEach((id) => { const el = $(id); if (el) el.classList.add('hidden'); });
+  if ($('students-table')) $('students-table').innerHTML = `<tbody><tr><td class="muted">Loading…</td></tr></tbody>`;
+  if ($('students-pager')) $('students-pager').innerHTML = '';
+  if ($('daily-table')) $('daily-table').innerHTML = `<tbody><tr><td class="muted">Loading…</td></tr></tbody>`;
   $('view-status').textContent = 'Loading…'; $('view-status').className = 'status info';
   try {
-    const res = await fetch('/api/college/' + token + '/contest/' + contestId);
+    const res = await fetch('/api/college/' + token + '/contest/' + reqId);
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || 'Not found');
+    if (String(currentContestId) !== reqId) return;
     applyPayload(d);
-  } catch (e) { $('view-status').textContent = e.message; $('view-status').className = 'status err'; }
+  } catch (e) {
+    if (String(currentContestId) !== reqId) return;
+    $('view-status').textContent = e.message; $('view-status').className = 'status err';
+  }
 }
 
 // ---------------- Read-only Excel exports ----------------
