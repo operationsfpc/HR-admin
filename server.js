@@ -761,6 +761,18 @@ function sendXlsx(res, buf, filename) {
   res.setHeader('Cache-Control', 'no-store');
   res.send(buf);
 }
+// A college workbook pins the single Node process for seconds, so concurrent
+// clicks for the same scope share one build instead of queueing behind each other.
+const exportFlights = new Map();
+async function sharedExport(key, build) {
+  const running = exportFlights.get(key);
+  if (running) return running;
+  const p = (async () => {
+    try { return await build(); } finally { exportFlights.delete(key); }
+  })();
+  exportFlights.set(key, p);
+  return p;
+}
 async function loadCourseExportData(contest) {
   const [dash, topics, categories, students, prog] = await Promise.all([
     contest.slug ? cachedLatestScrape(contest.slug) : null,
@@ -797,7 +809,7 @@ app.get('/api/export/course/:contestId', requireAdmin, async (req, res) => {
       ql && `Search="${q}"`,
     ].filter(Boolean);
 
-    const buf = await buildCourseWorkbook({
+    const buf = await sharedExport(`course:${contest.id}:${filterParts.join('|')}`, () => buildCourseWorkbook({
       collegeName: contest.college,
       contest,
       dash: data.dash,
@@ -807,7 +819,7 @@ app.get('/api/export/course/:contestId', requireAdmin, async (req, res) => {
       firstSolvedMap: data.firstSolvedMap,
       shareOrigin: requestOrigin(req),
       filterSummary: filterParts.join(', '),
-    });
+    }));
     const semPart = contest.semester ? `${contest.semester}_` : '';
     sendXlsx(res, buf, `${contest.college}_${semPart}${contest.name}_report`);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -838,14 +850,14 @@ app.get('/api/export/college/:collegeId', requireAdmin, async (req, res) => {
     const scopeHeading = scopeParts.length ? scopeParts.join(' · ') : 'All Courses & Semesters';
     const origin = requestOrigin(req);
     const collegeShareUrl = college.shareToken && origin ? `${origin}/college/${college.shareToken}` : '';
-    const buf = await buildCollegeWorkbook({
+    const buf = await sharedExport(`college:${college.name}:${scopeHeading}`, () => buildCollegeWorkbook({
       collegeName: college.name,
       collegeShareUrl,
       semesterFilter: scopeHeading,
       coursesData,
       allStudents,
       shareOrigin: origin,
-    });
+    }));
     const scopePart = scopeParts.length ? `_${scopeParts.join('_')}` : '_All';
     sendXlsx(res, buf, `${college.name}${scopePart}_Completion_Report`);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1137,11 +1149,11 @@ app.get('/api/shared/:token/export', async (req, res) => {
       (!ql || (s.name || '').toLowerCase().includes(ql) || (s.hrUsername || '').toLowerCase().includes(ql))
     );
     const filterParts = [campus && `Campus=${campus}`, department && `Dept=${department}`, section && `Sec=${section}`, year && `Year=${year}`, ql && `Search="${q}"`].filter(Boolean);
-    const buf = await buildCourseWorkbook({
+    const buf = await sharedExport(`course:${contest.id}:${filterParts.join('|')}`, () => buildCourseWorkbook({
       collegeName: contest.college, contest, dash: data.dash, students: filteredStudents,
       topics: data.topics, categories: data.categories, firstSolvedMap: data.firstSolvedMap,
       shareOrigin: requestOrigin(req), filterSummary: filterParts.join(', '),
-    });
+    }));
     const tag = [contest.course, contest.studyYear, contest.semester, contest.subject || contest.name].filter(Boolean).join('_');
     sendXlsx(res, buf, `${contest.college}_${tag}_Report`);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1324,11 +1336,11 @@ app.get('/api/college/:token/export/course/:contestId', async (req, res) => {
       (!ql || (s.name || '').toLowerCase().includes(ql) || (s.hrUsername || '').toLowerCase().includes(ql))
     );
     const filterParts = [campus && `Campus=${campus}`, department && `Dept=${department}`, section && `Sec=${section}`, year && `Year=${year}`, ql && `Search="${q}"`].filter(Boolean);
-    const buf = await buildCourseWorkbook({
+    const buf = await sharedExport(`course:${contest.id}:${filterParts.join('|')}`, () => buildCourseWorkbook({
       collegeName: contest.college, contest, dash: data.dash, students: filteredStudents,
       topics: data.topics, categories: data.categories, firstSolvedMap: data.firstSolvedMap,
       shareOrigin: requestOrigin(req), filterSummary: filterParts.join(', '),
-    });
+    }));
     const tag = [contest.course, contest.studyYear, contest.semester, contest.subject || contest.name].filter(Boolean).join('_');
     sendXlsx(res, buf, `${contest.college}_${tag}_Report`);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1353,14 +1365,14 @@ app.get('/api/college/:token/export/college', async (req, res) => {
     const scopeParts = [courseFilter, studyYearFilter, semesterFilter].filter(Boolean);
     const scopeHeading = scopeParts.length ? scopeParts.join(' · ') : 'All Courses & Semesters';
     const origin = requestOrigin(req);
-    const buf = await buildCollegeWorkbook({
+    const buf = await sharedExport(`college:${college.name}:${scopeParts.join(' · ') || 'All Courses & Semesters'}`, () => buildCollegeWorkbook({
       collegeName: college.name,
       collegeShareUrl: `${origin}/college/${req.params.token}`,
       semesterFilter: scopeHeading,
       coursesData,
       allStudents,
       shareOrigin: origin,
-    });
+    }));
     const scopePart = scopeParts.length ? `_${scopeParts.join('_')}` : '_All';
     sendXlsx(res, buf, `${college.name}${scopePart}_Completion_Report`);
   } catch (e) { res.status(500).json({ error: e.message }); }
