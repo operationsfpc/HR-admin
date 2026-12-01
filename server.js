@@ -18,7 +18,7 @@ const ADMIN_USER = process.env.ADMIN_USER || 'admin';
 const ADMIN_PASS = process.env.ADMIN_PASS || 'admin';
 const HR_EMAIL = process.env.HR_EMAIL || '';
 const HR_PASS = process.env.HR_PASS || '';
-const AUTO_SYNC = process.env.AUTO_SYNC === '1';
+const AUTO_SYNC = ['1', 'true', 'yes', 'on'].includes(String(process.env.AUTO_SYNC || '').trim().toLowerCase());
 const AUTO_TIMES = (process.env.AUTO_SYNC_TIMES || '06:00,18:00').split(',').map((s) => s.trim()).filter(Boolean);
 
 app.use(express.json({ limit: '12mb' }));
@@ -79,7 +79,7 @@ function compactScrapePayload(payload) {
     if (!qs) return u;
     const slim = {};
     for (const [k, st] of Object.entries(qs)) {
-      if (st && (st.solved || st.attempted || (st.score || 0) > 0)) slim[k] = st;
+      if (st && (st.solved || st.attempted)) slim[k] = st;
     }
     return { ...u, questionStatus: slim };
   });
@@ -603,12 +603,11 @@ function assembleDashboard({ slug, contest, leaderboard, questions, userMap, ref
     const questionStatus = {};
     for (const q of questions) {
       const cell = status[q.name];
-      if (cell) {
-        if (cell.solved) solved++;
-        if (cell.attempted) attempted++;
-        score += cell.score || 0;
-        if (cell.solved || cell.attempted || (cell.score || 0) > 0) questionStatus[q.name] = cell;
-      }
+      if (!cell || !(cell.solved || cell.attempted)) continue;
+      if (cell.solved) solved++;
+      if (cell.attempted) attempted++;
+      score += cell.score || 0;
+      questionStatus[q.name] = cell;
     }
     return { username: entry.username, rank: entry.rank, computedScore: score, solved, attempted, questionStatus };
   });
