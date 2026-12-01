@@ -72,9 +72,22 @@ async function once(key, load) {
   scrapeInFlight.set(key, p);
   return p;
 }
+function compactScrapePayload(payload) {
+  if (!payload || !Array.isArray(payload.users)) return payload;
+  const users = payload.users.map((u) => {
+    const qs = u.questionStatus;
+    if (!qs) return u;
+    const slim = {};
+    for (const [k, st] of Object.entries(qs)) {
+      if (st && (st.solved || st.attempted || (st.score || 0) > 0)) slim[k] = st;
+    }
+    return { ...u, questionStatus: slim };
+  });
+  return { ...payload, users };
+}
 async function cachedLatestScrape(slug) {
   if (!slug) return null;
-  return once('latest:' + slug, () => db.getLatestScrape(slug));
+  return once('latest:' + slug, async () => compactScrapePayload(await db.getLatestScrape(slug)));
 }
 async function cachedScrapeSeries(slug) {
   if (!slug) return [];
@@ -590,8 +603,12 @@ function assembleDashboard({ slug, contest, leaderboard, questions, userMap, ref
     const questionStatus = {};
     for (const q of questions) {
       const cell = status[q.name];
-      if (cell) { questionStatus[q.name] = cell; if (cell.solved) solved++; if (cell.attempted) attempted++; score += cell.score || 0; }
-      else questionStatus[q.name] = { score: 0, points: q.points, attempted: false, solved: false };
+      if (cell) {
+        if (cell.solved) solved++;
+        if (cell.attempted) attempted++;
+        score += cell.score || 0;
+        if (cell.solved || cell.attempted || (cell.score || 0) > 0) questionStatus[q.name] = cell;
+      }
     }
     return { username: entry.username, rank: entry.rank, computedScore: score, solved, attempted, questionStatus };
   });

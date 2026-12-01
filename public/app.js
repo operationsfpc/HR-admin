@@ -946,6 +946,7 @@ $('dash-college').addEventListener('change', async (e) => {
   if ($('dash-course')) $('dash-course').value = '';
   if ($('dash-year')) $('dash-year').value = '';
   if ($('dash-semester')) $('dash-semester').value = '';
+  clearDashboardView('Loading courses…');
   await loadDashContests();
 });
 $('dash-course')?.addEventListener('change', () => {
@@ -1154,15 +1155,34 @@ function applyDashboard(d) {
   setStatus($('dash-status'), dashData ? '' : `"${d.contest.name}" not synced yet. Connect HackerRank and Sync now.`, 'info');
 }
 
+function clearDashboardView(msg = 'Loading…') {
+  dashData = null; dashTopics = {}; dashCats = {}; roster = [];
+  fillFilters();
+  renderSummary();
+  renderTopicAnalysis();
+  renderCompletion();
+  renderCategoryChart();
+  if ($('students-table')) $('students-table').innerHTML = `<tbody><tr><td class="muted">${esc(msg)}</td></tr></tbody>`;
+  if ($('students-pager')) $('students-pager').innerHTML = '';
+  setStatus($('dash-status'), msg, 'info');
+}
+
 async function loadDashboard() {
   solvedFilter = null;
   studentsPage = 1;
   showContestLink();
   if (!selectedContestId) {
     // Only when there's no contest do we need the whole-college roster.
-    roster = selectedCollegeId ? (await api('/api/students?college=' + encodeURIComponent(collegeName(selectedCollegeId)))).students || [] : [];
-    dashData = null; dashTopics = {}; fillFilters(); renderSummary(); renderTopicAnalysis(); renderStudents();
-    setStatus($('dash-status'), 'No course yet — add one with ＋ Course.', 'info'); return;
+    clearDashboardView(selectedCollegeId ? 'Loading students…' : '');
+    try {
+      roster = selectedCollegeId ? (await api('/api/students?college=' + encodeURIComponent(collegeName(selectedCollegeId)))).students || [] : [];
+    } catch (e) {
+      setStatus($('dash-status'), 'Failed to load students: ' + e.message, 'err');
+      roster = [];
+    }
+    dashData = null; dashTopics = {}; dashCats = {}; fillFilters(); renderSummary(); renderTopicAnalysis(); renderCompletion(); renderCategoryChart(); renderStudents();
+    if (!roster.length || selectedCollegeId) setStatus($('dash-status'), 'No course yet — add one with ＋ Course.', 'info');
+    return;
   }
   const id = String(selectedContestId);
   const cached = dashCache.get(id);
@@ -1171,13 +1191,19 @@ async function loadDashboard() {
     revalidateDashboard(id);                      // then refresh quietly in the background
     return;
   }
-  setStatus($('dash-status'), 'Loading…', 'info');
-  // The contest-dashboard call already returns this contest's students, so skip the redundant roster fetch.
-  const d = await api('/api/contest-dashboard/' + id);
-  dashCache.set(id, d);
-  if (String(selectedContestId) !== id) return;   // user switched away while it loaded
-  applyDashboard(d);
-  prefetchSiblingContests();
+  clearDashboardView('Loading…');
+  try {
+    // The contest-dashboard call already returns this contest's students, so skip the redundant roster fetch.
+    const d = await api('/api/contest-dashboard/' + id);
+    dashCache.set(id, d);
+    if (String(selectedContestId) !== id) return;   // user switched away while it loaded
+    applyDashboard(d);
+    prefetchSiblingContests();
+  } catch (e) {
+    if (String(selectedContestId) !== id) return;
+    clearDashboardView('');
+    setStatus($('dash-status'), 'Failed to load course: ' + e.message, 'err');
+  }
 }
 
 // Refresh a cached dashboard in the background; re-render only if still shown.
@@ -1673,19 +1699,30 @@ function fmtDay(s) { const dt = new Date(s + 'T00:00:00'); return isNaN(dt) ? s 
 
 async function renderDaily() {
   const t = $('daily-table');
-  if (!dailyContestId) { t.innerHTML = ''; $('daily-note').textContent = ''; dailyDataCache = null; if ($('daily-table-pager')) $('daily-table-pager').innerHTML = ''; return; }
-  const d = await api('/api/daily/' + dailyContestId);
-  dailyDataCache = d;
-  if (!d.days.length) { t.innerHTML = `<tbody><tr><td class="muted">No snapshots yet — sync this course on at least one day (ideally daily) to build history.</td></tr></tbody>`; $('daily-note').textContent = ''; if ($('daily-table-pager')) $('daily-table-pager').innerHTML = ''; return; }
-  // Populate filter dropdowns from this course's students.
-  const dailyLabels = { department: 'departments', section: 'sections', year: 'years', campus: 'campuses' };
-  for (const [id, key] of [['daily-f-campus', 'campus'], ['daily-f-department', 'department'], ['daily-f-section', 'section'], ['daily-f-year', 'year']]) {
-    const sel = $(id); const prev = sel.value;
-    const vals = Array.from(new Set(d.students.map((s) => s[key]).filter(Boolean))).sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
-    sel.innerHTML = `<option value="">All ${dailyLabels[key]}</option>` + vals.map((v) => `<option>${esc(v)}</option>`).join('');
-    if (vals.includes(prev)) sel.value = prev;
+  const reqId = String(dailyContestId || '');
+  if (!reqId) { t.innerHTML = ''; $('daily-note').textContent = ''; dailyDataCache = null; if ($('daily-table-pager')) $('daily-table-pager').innerHTML = ''; return; }
+  dailyDataCache = null;
+  t.innerHTML = `<tbody><tr><td class="muted">Loading daily progress…</td></tr></tbody>`;
+  $('daily-note').textContent = '';
+  if ($('daily-table-pager')) $('daily-table-pager').innerHTML = '';
+  try {
+    const d = await api('/api/daily/' + reqId);
+    if (String(dailyContestId || '') !== reqId) return;
+    dailyDataCache = d;
+    if (!d.days.length) { t.innerHTML = `<tbody><tr><td class="muted">No snapshots yet — sync this course on at least one day (ideally daily) to build history.</td></tr></tbody>`; $('daily-note').textContent = ''; if ($('daily-table-pager')) $('daily-table-pager').innerHTML = ''; return; }
+    // Populate filter dropdowns from this course's students.
+    const dailyLabels = { department: 'departments', section: 'sections', year: 'years', campus: 'campuses' };
+    for (const [id, key] of [['daily-f-campus', 'campus'], ['daily-f-department', 'department'], ['daily-f-section', 'section'], ['daily-f-year', 'year']]) {
+      const sel = $(id); const prev = sel.value;
+      const vals = Array.from(new Set(d.students.map((s) => s[key]).filter(Boolean))).sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
+      sel.innerHTML = `<option value="">All ${dailyLabels[key]}</option>` + vals.map((v) => `<option>${esc(v)}</option>`).join('');
+      if (vals.includes(prev)) sel.value = prev;
+    }
+    drawDailyTable();
+  } catch (e) {
+    if (String(dailyContestId || '') !== reqId) return;
+    t.innerHTML = `<tbody><tr><td class="muted">Failed to load daily progress: ${esc(e.message)}</td></tr></tbody>`;
   }
-  drawDailyTable();
 }
 
 function getFilteredDailyStudents() {
