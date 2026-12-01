@@ -4,9 +4,9 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { login, createJar, parseContestSlug, normalizeContestUrl, fetchAllLeaderboard, buildMatrix } from './lib/hackerrank.js';
 import { buildMockDashboard } from './lib/mock.js';
-import { buildCourseWorkbook, buildCollegeWorkbook, buildStudentWorkbook } from './lib/excel-export.js';
 import * as db from './lib/db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -85,6 +85,24 @@ function compactScrapePayload(payload) {
   });
   return { ...payload, users };
 }
+const firstSolvedCache = new Map();
+const firstSolvedInFlight = new Map();
+const FIRST_SOLVED_CACHE_MAX = 8;
+async function cachedFirstSolvedMap(slug) {
+  if (!slug) return new Map();
+  if (firstSolvedCache.has(slug)) return firstSolvedCache.get(slug);
+  if (firstSolvedInFlight.has(slug)) return firstSolvedInFlight.get(slug);
+  const p = (async () => {
+    try {
+      const m = await db.getFirstSolvedMap(slug);
+      if (firstSolvedCache.size >= FIRST_SOLVED_CACHE_MAX) firstSolvedCache.delete(firstSolvedCache.keys().next().value);
+      firstSolvedCache.set(slug, m);
+      return m;
+    } finally { firstSolvedInFlight.delete(slug); }
+  })();
+  firstSolvedInFlight.set(slug, p);
+  return p;
+}
 async function cachedLatestScrape(slug) {
   if (!slug) return null;
   return once('latest:' + slug, async () => compactScrapePayload(await db.getLatestScrape(slug)));
@@ -93,7 +111,7 @@ async function cachedScrapeSeries(slug) {
   if (!slug) return [];
   return once('series:' + slug, () => db.getScrapeSeries(slug));
 }
-function invalidateScrapeCache(slug) { scrapeCache.delete('latest:' + slug); scrapeCache.delete('series:' + slug); }
+function invalidateScrapeCache(slug) { scrapeCache.delete('latest:' + slug); scrapeCache.delete('series:' + slug); firstSolvedCache.delete(slug); }
 // Trim old scrapes for a course after each save (keep latest-per-day, last N days).
 // Trends come from the permanent hc_daily_progress table, so raw snapshots only
 // need to cover the recent window. Fire-and-forget; a prune failure must never
@@ -798,15 +816,118 @@ async function sharedExport(key, build) {
   exportFlights.set(key, p);
   return p;
 }
+// Background export job registry so slow workbooks don't hit hosting proxy timeouts.
+const EXCEL_WORKER_URL = new URL('./lib/excel-worker.js', import.meta.url);
+function runExcelWorker(type, args) {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(EXCEL_WORKER_URL, { workerData: { type, args } });
+    let settled = false;
+    w.once('message', (ab) => {
+      settled = true;
+      resolve(Buffer.from(ab));
+    });
+    w.once('error', (err) => {
+      if (!settled) { settled = true; reject(err); }
+    });
+    w.once('exit', (code) => {
+      if (!settled && code !== 0) {
+        settled = true;
+        reject(new Error(`Excel worker stopped with exit code ${code}`));
+      }
+    });
+  });
+}
+const exportJobs = new Map();
+const exportJobByKey = new Map();
+const EXPORT_JOB_TTL_MS = 5 * 60 * 1000;
+const EXPORT_JOB_MAX = 6;
+function pruneExportJobs() {
+  const now = Date.now();
+  for (const [id, job] of exportJobs.entries()) {
+    if (job.status !== 'pending' && now - (job.finishedAt || job.createdAt) > EXPORT_JOB_TTL_MS) {
+      exportJobs.delete(id);
+      if (exportJobByKey.get(job.key) === id) exportJobByKey.delete(job.key);
+    }
+  }
+  while (exportJobs.size > EXPORT_JOB_MAX) {
+    let evicted = false;
+    for (const [id, job] of exportJobs.entries()) {
+      if (job.status !== 'pending') {
+        exportJobs.delete(id);
+        if (exportJobByKey.get(job.key) === id) exportJobByKey.delete(job.key);
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted) break;
+  }
+}
+function isAuthorizedForExportJob(req, job) {
+  if (job.requiresAdmin) {
+    const t = req.get('x-admin-token') || req.query.adminToken;
+    return verifyAdminToken(t) || (t && adminTokens.has(t));
+  }
+  if (job.scopeToken) return String(req.query.token || '') === String(job.scopeToken);
+  return true;
+}
+async function handleExportRequest(req, res, { key, filename, requiresAdmin = false, scopeToken = '', build }) {
+  if (req.query.async === '1') {
+    pruneExportJobs();
+    const existingId = exportJobByKey.get(key);
+    const existing = existingId ? exportJobs.get(existingId) : null;
+    if (existing && (existing.status === 'pending' || (existing.status === 'done' && Date.now() - existing.finishedAt < EXPORT_JOB_TTL_MS))) {
+      return res.status(202).json({ jobId: existing.id, status: existing.status });
+    }
+    const jobId = crypto.randomBytes(12).toString('hex');
+    const job = { id: jobId, key, filename, requiresAdmin, scopeToken, status: 'pending', error: null, statusCode: 500, buf: null, createdAt: Date.now(), finishedAt: null };
+    exportJobs.set(jobId, job);
+    exportJobByKey.set(key, jobId);
+    Promise.resolve().then(() => sharedExport(key, build)).then((buf) => {
+      job.buf = buf;
+      job.status = 'done';
+      job.finishedAt = Date.now();
+    }).catch((e) => {
+      job.error = e.message || 'Export failed';
+      job.statusCode = e.status || 500;
+      job.status = 'error';
+      job.finishedAt = Date.now();
+    });
+    return res.status(202).json({ jobId, status: 'pending' });
+  }
+  const buf = await sharedExport(key, build);
+  return sendXlsx(res, buf, filename);
+}
+app.get('/api/export-jobs/:jobId', (req, res) => {
+  pruneExportJobs();
+  const job = exportJobs.get(req.params.jobId);
+  if (!job) return res.status(404).json({ error: 'Export job expired or not found.' });
+  if (!isAuthorizedForExportJob(req, job)) return res.status(401).json({ error: 'Unauthorized.' });
+  res.json({
+    jobId: job.id,
+    status: job.status,
+    elapsedSec: Math.round((Date.now() - job.createdAt) / 1000),
+    error: job.error || undefined,
+  });
+});
+app.get('/api/export-jobs/:jobId/download', (req, res) => {
+  pruneExportJobs();
+  const job = exportJobs.get(req.params.jobId);
+  if (!job) return res.status(404).json({ error: 'Export job expired or not found.' });
+  if (!isAuthorizedForExportJob(req, job)) return res.status(401).json({ error: 'Unauthorized.' });
+  if (job.status === 'error') return res.status(job.statusCode || 500).json({ error: job.error || 'Export failed.' });
+  if (job.status !== 'done' || !job.buf) return res.status(409).json({ error: 'Export is not ready yet.' });
+  sendXlsx(res, job.buf, job.filename);
+});
+
 async function loadCourseExportData(contest) {
-  const [dash, topics, categories, students, prog] = await Promise.all([
+  const [dash, topics, categories, students, firstSolvedMap] = await Promise.all([
     contest.slug ? cachedLatestScrape(contest.slug) : null,
     contest.slug ? db.getTopics(contest.slug) : {},
     contest.slug ? db.getQuestionCategories(contest.slug) : {},
     db.listStudentsForContest(contest.id),
-    contest.slug ? db.getStudentProgressMap(contest.slug) : { firstSolved: new Map() },
+    contest.slug ? cachedFirstSolvedMap(contest.slug) : new Map(),
   ]);
-  return { contest, dash, topics, categories, students, firstSolvedMap: prog.firstSolved };
+  return { contest, dash, topics, categories, students, firstSolvedMap };
 }
 
 // Single course styled workbook (optional campus/department/section/year/q filters).
@@ -814,18 +935,10 @@ app.get('/api/export/course/:contestId', requireAdmin, async (req, res) => {
   try {
     const contest = await db.getContest(req.params.contestId);
     if (!contest) return res.status(404).json({ error: 'Course not found.' });
-    const data = await loadCourseExportData(contest);
-    if (!data.dash) return res.status(400).json({ error: 'No synced results for this course yet — sync first, then export.' });
+    if (!contest.slug) return res.status(400).json({ error: 'No synced results for this course yet — sync first, then export.' });
 
     const { campus = '', department = '', section = '', year = '', q = '' } = req.query;
     const ql = String(q || '').trim().toLowerCase();
-    const filteredStudents = data.students.filter((s) =>
-      (!campus || s.campus === campus) &&
-      (!department || s.department === department) &&
-      (!section || s.section === section) &&
-      (!year || s.year === year) &&
-      (!ql || (s.name || '').toLowerCase().includes(ql) || (s.hrUsername || '').toLowerCase().includes(ql) || (s.registerNo || '').toLowerCase().includes(ql))
-    );
     const filterParts = [
       campus && `Campus=${campus}`,
       department && `Dept=${department}`,
@@ -833,21 +946,37 @@ app.get('/api/export/course/:contestId', requireAdmin, async (req, res) => {
       year && `Year=${year}`,
       ql && `Search="${q}"`,
     ].filter(Boolean);
-
-    const buf = await sharedExport(`course:${contest.id}:${filterParts.join('|')}`, () => buildCourseWorkbook({
-      collegeName: contest.college,
-      contest,
-      dash: data.dash,
-      students: filteredStudents,
-      topics: data.topics,
-      categories: data.categories,
-      firstSolvedMap: data.firstSolvedMap,
-      shareOrigin: requestOrigin(req),
-      filterSummary: filterParts.join(', '),
-    }));
     const semPart = contest.semester ? `${contest.semester}_` : '';
-    sendXlsx(res, buf, `${contest.college}_${semPart}${contest.name}_report`);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const origin = requestOrigin(req);
+
+    await handleExportRequest(req, res, {
+      key: `course:${contest.id}:${filterParts.join('|')}`,
+      filename: `${contest.college}_${semPart}${contest.name}_report`,
+      requiresAdmin: true,
+      build: async () => {
+        const data = await loadCourseExportData(contest);
+        if (!data.dash) { const err = new Error('No synced results for this course yet — sync first, then export.'); err.status = 400; throw err; }
+        const filteredStudents = data.students.filter((s) =>
+          (!campus || s.campus === campus) &&
+          (!department || s.department === department) &&
+          (!section || s.section === section) &&
+          (!year || s.year === year) &&
+          (!ql || (s.name || '').toLowerCase().includes(ql) || (s.hrUsername || '').toLowerCase().includes(ql) || (s.registerNo || '').toLowerCase().includes(ql))
+        );
+        return runExcelWorker('course', {
+          collegeName: contest.college,
+          contest,
+          dash: data.dash,
+          students: filteredStudents,
+          topics: data.topics,
+          categories: data.categories,
+          firstSolvedMap: data.firstSolvedMap,
+          shareOrigin: origin,
+          filterSummary: filterParts.join(', '),
+        });
+      },
+    });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // College-wide or filtered (Course / Year / Semester) multi-course styled workbook.
@@ -860,32 +989,38 @@ app.get('/api/export/college/:collegeId', requireAdmin, async (req, res) => {
     const studyYearFilter = req.query.studyYear ? String(req.query.studyYear).trim() : '';
     const semesterFilter = req.query.semester ? String(req.query.semester).trim() : '';
     const includeArchived = req.query.includeArchived !== 'false';
-    const [allStudents, contests] = await Promise.all([
-      db.listStudents({ college: college.name }),
-      db.listContests(college.name, {
-        course: courseFilter || undefined,
-        studyYear: studyYearFilter || undefined,
-        semester: semesterFilter || undefined,
-        includeArchived,
-      }),
-    ]);
-
-    const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
     const scopeParts = [courseFilter, studyYearFilter, semesterFilter].filter(Boolean);
     const scopeHeading = scopeParts.length ? scopeParts.join(' · ') : 'All Courses & Semesters';
+    const scopePart = scopeParts.length ? `_${scopeParts.join('_')}` : '_All';
     const origin = requestOrigin(req);
     const collegeShareUrl = college.shareToken && origin ? `${origin}/college/${college.shareToken}` : '';
-    const buf = await sharedExport(`college:${college.name}:${scopeHeading}`, () => buildCollegeWorkbook({
-      collegeName: college.name,
-      collegeShareUrl,
-      semesterFilter: scopeHeading,
-      coursesData,
-      allStudents,
-      shareOrigin: origin,
-    }));
-    const scopePart = scopeParts.length ? `_${scopeParts.join('_')}` : '_All';
-    sendXlsx(res, buf, `${college.name}${scopePart}_Completion_Report`);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+
+    await handleExportRequest(req, res, {
+      key: `college:${college.name}:${scopeHeading}:${includeArchived}`,
+      filename: `${college.name}${scopePart}_Completion_Report`,
+      requiresAdmin: true,
+      build: async () => {
+        const [allStudents, contests] = await Promise.all([
+          db.listStudents({ college: college.name }),
+          db.listContests(college.name, {
+            course: courseFilter || undefined,
+            studyYear: studyYearFilter || undefined,
+            semester: semesterFilter || undefined,
+            includeArchived,
+          }),
+        ]);
+        const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
+        return runExcelWorker('college', {
+          collegeName: college.name,
+          collegeShareUrl,
+          semesterFilter: scopeHeading,
+          coursesData,
+          allStudents,
+          shareOrigin: origin,
+        });
+      },
+    });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // Individual student complete progress transcript across all semesters & courses.
@@ -893,16 +1028,20 @@ app.get('/api/export/student/:studentId', requireAdmin, async (req, res) => {
   try {
     const student = await db.getStudent(req.params.studentId);
     if (!student) return res.status(404).json({ error: 'Student not found.' });
-    const contests = await db.listContestsForStudent(student.college, student.usernameKey || student.hrUsername);
-    const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
-    const buf = await sharedExport(`student:${req.params.studentId}`, () => buildStudentWorkbook({
-      student,
-      coursesData,
-      shareOrigin: requestOrigin(req),
-    }));
     const who = student.registerNo ? `${student.name}_${student.registerNo}` : (student.name || student.hrUsername);
-    sendXlsx(res, buf, `${who}_Progress_Report`);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const origin = requestOrigin(req);
+
+    await handleExportRequest(req, res, {
+      key: `student:${req.params.studentId}`,
+      filename: `${who}_Progress_Report`,
+      requiresAdmin: true,
+      build: async () => {
+        const contests = await db.listContestsForStudent(student.college, student.usernameKey || student.hrUsername);
+        const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
+        return runExcelWorker('student', { student, coursesData, shareOrigin: origin });
+      },
+    });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // Topics editor (admin): list questions + current topics for a contest.
@@ -1165,23 +1304,33 @@ app.get('/api/shared/:token/export', async (req, res) => {
   try {
     const contest = await db.getContestByShareToken(req.params.token);
     if (!contest) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
-    const data = await loadCourseExportData(contest);
+    if (!contest.slug) return res.status(400).json({ error: 'No synced results for this course yet — sync first, then export.' });
     const { campus = '', department = '', section = '', year = '', q = '' } = req.query;
-    const ql = String(q).trim().toLowerCase();
-    const filteredStudents = data.students.filter((s) =>
-      (!campus || s.campus === campus) && (!department || s.department === department) &&
-      (!section || s.section === section) && (!year || s.year === year) &&
-      (!ql || (s.name || '').toLowerCase().includes(ql) || (s.hrUsername || '').toLowerCase().includes(ql))
-    );
+    const ql = String(q || '').trim().toLowerCase();
     const filterParts = [campus && `Campus=${campus}`, department && `Dept=${department}`, section && `Sec=${section}`, year && `Year=${year}`, ql && `Search="${q}"`].filter(Boolean);
-    const buf = await sharedExport(`course:${contest.id}:${filterParts.join('|')}`, () => buildCourseWorkbook({
-      collegeName: contest.college, contest, dash: data.dash, students: filteredStudents,
-      topics: data.topics, categories: data.categories, firstSolvedMap: data.firstSolvedMap,
-      shareOrigin: requestOrigin(req), filterSummary: filterParts.join(', '),
-    }));
     const tag = [contest.course, contest.studyYear, contest.semester, contest.subject || contest.name].filter(Boolean).join('_');
-    sendXlsx(res, buf, `${contest.college}_${tag}_Report`);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const origin = requestOrigin(req);
+
+    await handleExportRequest(req, res, {
+      key: `course:${contest.id}:${filterParts.join('|')}`,
+      filename: `${contest.college}_${tag}_Report`,
+      scopeToken: req.params.token,
+      build: async () => {
+        const data = await loadCourseExportData(contest);
+        if (!data.dash) { const err = new Error('No synced results for this course yet — sync first, then export.'); err.status = 400; throw err; }
+        const filteredStudents = data.students.filter((s) =>
+          (!campus || s.campus === campus) && (!department || s.department === department) &&
+          (!section || s.section === section) && (!year || s.year === year) &&
+          (!ql || (s.name || '').toLowerCase().includes(ql) || (s.hrUsername || '').toLowerCase().includes(ql))
+        );
+        return runExcelWorker('course', {
+          collegeName: contest.college, contest, dash: data.dash, students: filteredStudents,
+          topics: data.topics, categories: data.categories, firstSolvedMap: data.firstSolvedMap,
+          shareOrigin: origin, filterSummary: filterParts.join(', '),
+        });
+      },
+    });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 app.get('/api/shared/:token/export/student/:studentId', async (req, res) => {
   try {
@@ -1189,11 +1338,19 @@ app.get('/api/shared/:token/export/student/:studentId', async (req, res) => {
     if (!contest) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
     const student = await db.getStudent(req.params.studentId);
     if (!student || student.college !== contest.college) return res.status(404).json({ error: 'Student not found.' });
-    const coursesData = [await loadCourseExportData(contest)];
-    const buf = await sharedExport(`student:${req.params.studentId}`, () => buildStudentWorkbook({ student, coursesData, shareOrigin: requestOrigin(req) }));
     const who = student.registerNo ? `${student.name}_${student.registerNo}` : (student.name || student.hrUsername);
-    sendXlsx(res, buf, `${who}_Progress_Report`);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const origin = requestOrigin(req);
+
+    await handleExportRequest(req, res, {
+      key: `student:${req.params.studentId}:${contest.id}`,
+      filename: `${who}_Progress_Report`,
+      scopeToken: req.params.token,
+      build: async () => {
+        const coursesData = [await loadCourseExportData(contest)];
+        return runExcelWorker('student', { student, coursesData, shareOrigin: origin });
+      },
+    });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // Read-only contest sync stream using server environment credentials (no prompt required)
@@ -1352,23 +1509,34 @@ app.get('/api/college/:token/export/course/:contestId', async (req, res) => {
     if (!college) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
     const contest = await db.getContest(req.params.contestId);
     if (!contest || contest.college !== college.name) return res.status(404).json({ error: 'Course not found.' });
-    const data = await loadCourseExportData(contest);
+    if (!contest.slug) return res.status(400).json({ error: 'No synced results for this course yet — sync first, then export.' });
+
     const { campus = '', department = '', section = '', year = '', q = '' } = req.query;
-    const ql = String(q).trim().toLowerCase();
-    const filteredStudents = data.students.filter((s) =>
-      (!campus || s.campus === campus) && (!department || s.department === department) &&
-      (!section || s.section === section) && (!year || s.year === year) &&
-      (!ql || (s.name || '').toLowerCase().includes(ql) || (s.hrUsername || '').toLowerCase().includes(ql))
-    );
+    const ql = String(q || '').trim().toLowerCase();
     const filterParts = [campus && `Campus=${campus}`, department && `Dept=${department}`, section && `Sec=${section}`, year && `Year=${year}`, ql && `Search="${q}"`].filter(Boolean);
-    const buf = await sharedExport(`course:${contest.id}:${filterParts.join('|')}`, () => buildCourseWorkbook({
-      collegeName: contest.college, contest, dash: data.dash, students: filteredStudents,
-      topics: data.topics, categories: data.categories, firstSolvedMap: data.firstSolvedMap,
-      shareOrigin: requestOrigin(req), filterSummary: filterParts.join(', '),
-    }));
     const tag = [contest.course, contest.studyYear, contest.semester, contest.subject || contest.name].filter(Boolean).join('_');
-    sendXlsx(res, buf, `${contest.college}_${tag}_Report`);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const origin = requestOrigin(req);
+
+    await handleExportRequest(req, res, {
+      key: `course:${contest.id}:${filterParts.join('|')}`,
+      filename: `${contest.college}_${tag}_Report`,
+      scopeToken: req.params.token,
+      build: async () => {
+        const data = await loadCourseExportData(contest);
+        if (!data.dash) { const err = new Error('No synced results for this course yet — sync first, then export.'); err.status = 400; throw err; }
+        const filteredStudents = data.students.filter((s) =>
+          (!campus || s.campus === campus) && (!department || s.department === department) &&
+          (!section || s.section === section) && (!year || s.year === year) &&
+          (!ql || (s.name || '').toLowerCase().includes(ql) || (s.hrUsername || '').toLowerCase().includes(ql))
+        );
+        return runExcelWorker('course', {
+          collegeName: contest.college, contest, dash: data.dash, students: filteredStudents,
+          topics: data.topics, categories: data.categories, firstSolvedMap: data.firstSolvedMap,
+          shareOrigin: origin, filterSummary: filterParts.join(', '),
+        });
+      },
+    });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 app.get('/api/college/:token/export/college', async (req, res) => {
   try {
@@ -1377,30 +1545,37 @@ app.get('/api/college/:token/export/college', async (req, res) => {
     const courseFilter = req.query.course ? String(req.query.course).trim() : '';
     const studyYearFilter = req.query.studyYear ? String(req.query.studyYear).trim() : '';
     const semesterFilter = req.query.semester ? String(req.query.semester).trim() : '';
-    const [allStudents, contests] = await Promise.all([
-      db.listStudents({ college: college.name }),
-      db.listContests(college.name, {
-        course: courseFilter || undefined,
-        studyYear: studyYearFilter || undefined,
-        semester: semesterFilter || undefined,
-        includeArchived: true,
-      }),
-    ]);
-    const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
     const scopeParts = [courseFilter, studyYearFilter, semesterFilter].filter(Boolean);
     const scopeHeading = scopeParts.length ? scopeParts.join(' · ') : 'All Courses & Semesters';
-    const origin = requestOrigin(req);
-    const buf = await sharedExport(`college:${college.name}:${scopeParts.join(' · ') || 'All Courses & Semesters'}`, () => buildCollegeWorkbook({
-      collegeName: college.name,
-      collegeShareUrl: `${origin}/college/${req.params.token}`,
-      semesterFilter: scopeHeading,
-      coursesData,
-      allStudents,
-      shareOrigin: origin,
-    }));
     const scopePart = scopeParts.length ? `_${scopeParts.join('_')}` : '_All';
-    sendXlsx(res, buf, `${college.name}${scopePart}_Completion_Report`);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const origin = requestOrigin(req);
+
+    await handleExportRequest(req, res, {
+      key: `college:${college.name}:${scopeHeading}:true`,
+      filename: `${college.name}${scopePart}_Completion_Report`,
+      scopeToken: req.params.token,
+      build: async () => {
+        const [allStudents, contests] = await Promise.all([
+          db.listStudents({ college: college.name }),
+          db.listContests(college.name, {
+            course: courseFilter || undefined,
+            studyYear: studyYearFilter || undefined,
+            semester: semesterFilter || undefined,
+            includeArchived: true,
+          }),
+        ]);
+        const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
+        return runExcelWorker('college', {
+          collegeName: college.name,
+          collegeShareUrl: `${origin}/college/${req.params.token}`,
+          semesterFilter: scopeHeading,
+          coursesData,
+          allStudents,
+          shareOrigin: origin,
+        });
+      },
+    });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 app.get('/api/college/:token/export/student/:studentId', async (req, res) => {
   try {
@@ -1408,12 +1583,20 @@ app.get('/api/college/:token/export/student/:studentId', async (req, res) => {
     if (!college) return res.status(404).json({ error: 'This link is invalid or was revoked.' });
     const student = await db.getStudent(req.params.studentId);
     if (!student || student.college !== college.name) return res.status(404).json({ error: 'Student not found.' });
-    const contests = await db.listContestsForStudent(student.college, student.usernameKey || student.hrUsername);
-    const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
-    const buf = await sharedExport(`student:${req.params.studentId}`, () => buildStudentWorkbook({ student, coursesData, shareOrigin: requestOrigin(req) }));
     const who = student.registerNo ? `${student.name}_${student.registerNo}` : (student.name || student.hrUsername);
-    sendXlsx(res, buf, `${who}_Progress_Report`);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    const origin = requestOrigin(req);
+
+    await handleExportRequest(req, res, {
+      key: `student:${req.params.studentId}`,
+      filename: `${who}_Progress_Report`,
+      scopeToken: req.params.token,
+      build: async () => {
+        const contests = await db.listContestsForStudent(student.college, student.usernameKey || student.hrUsername);
+        const coursesData = await mapLimit(contests, 4, (ct) => loadCourseExportData(ct));
+        return runExcelWorker('student', { student, coursesData, shareOrigin: origin });
+      },
+    });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 // Read-only college sync stream using server environment credentials (no prompt required)

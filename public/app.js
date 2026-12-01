@@ -34,8 +34,28 @@ async function downloadAuthExcel(url, fallbackName, statusEl) {
   try {
     const headers = {};
     if (adminToken) headers['x-admin-token'] = adminToken;
-    const res = await fetch(url, { headers });
+    const reqUrl = url + (url.includes('?') ? '&' : '?') + 'async=1';
+    let res = await fetch(reqUrl, { headers });
     if (res.status === 401) { logout(); throw new Error('Session expired.'); }
+    if (res.status === 202) {
+      const { jobId } = await res.json();
+      const t0 = Date.now();
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const stRes = await fetch(`/api/export-jobs/${encodeURIComponent(jobId)}`, { headers });
+        if (stRes.status === 401) { logout(); throw new Error('Session expired.'); }
+        const st = await stRes.json().catch(() => ({}));
+        if (!stRes.ok) throw new Error(st.error || `Export failed (${stRes.status})`);
+        if (st.status === 'error') throw new Error(st.error || 'Export failed');
+        if (st.status === 'done') {
+          res = await fetch(`/api/export-jobs/${encodeURIComponent(jobId)}/download`, { headers });
+          if (res.status === 401) { logout(); throw new Error('Session expired.'); }
+          break;
+        }
+        const secs = Math.max(1, Math.round((Date.now() - t0) / 1000));
+        if (statusEl) setStatus(statusEl, `Generating formatted Excel report… (${secs}s)`, 'info');
+      }
+    }
     if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || `Export failed (${res.status})`); }
     const blob = await res.blob();
     const cd = res.headers.get('content-disposition') || '';
@@ -1447,13 +1467,14 @@ function topicChartSVG(rows) {
 }
 function renderTopicAnalysis() {
   const card = $('topic-analysis-card');
-  if (!dashData) { card.classList.add('hidden'); return; }
-  const byUser = new Map(dashData.users.map((u) => [u.username.toLowerCase(), u]));
+  const questions = (dashData && Array.isArray(dashData.questions)) ? dashData.questions : [];
+  if (!dashData || !questions.length) { taRows = []; card.classList.add('hidden'); return; }
+  const byUser = new Map((dashData.users || []).map((u) => [u.username.toLowerCase(), u]));
   const participants = roster.map((s) => byUser.get((s.hrUsername || '').toLowerCase())).filter(Boolean);
-  if (!participants.length) { card.classList.add('hidden'); return; }
+  if (!participants.length) { taRows = []; card.classList.add('hidden'); return; }
 
   const topicQs = new Map();
-  for (const q of dashData.questions) {
+  for (const q of questions) {
     const t = dashTopics[q.name] || splitTitle(q.name).tag || 'Other';
     if (!topicQs.has(t)) topicQs.set(t, []);
     topicQs.get(t).push(q.name);
@@ -1466,8 +1487,9 @@ function renderTopicAnalysis() {
     return { topic, questions: qs.length, solveRate: denom ? Math.round((solved / denom) * 100) : 0, avgSolved: +(solved / participants.length).toFixed(2) };
   });
 
-  const weakest = rows.reduce((a, b) => (b.solveRate < a.solveRate ? b : a), rows[0]);
   taRows = rows;
+  if (!rows.length) { card.classList.add('hidden'); return; }
+  const weakest = rows.reduce((a, b) => (b.solveRate < a.solveRate ? b : a), rows[0]);
   $('ta-note').textContent = `· ${participants.length} participants · ${rows.length} topics · weakest: ${weakest.topic} (${weakest.solveRate}%)`;
   $('ta-chart').innerHTML = topicChartSVG(rows);
   $('topic-analysis-table').innerHTML =
