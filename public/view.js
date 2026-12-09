@@ -1017,7 +1017,7 @@ $('students-table').addEventListener('click', (e) => {
   if (editBtn) {
     e.preventDefault();
     const stId = editBtn.dataset.editStudent;
-    requestAdminPermission(() => openEditStudent(stId));
+    openEditStudent(stId);
     return;
   }
   const l = e.target.closest('.user-link[data-user]');
