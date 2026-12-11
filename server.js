@@ -750,9 +750,17 @@ function titleTag(name) { const m = String(name).split(/\s+[–—-]\s+/); retur
 function resolveTopic(saved, name) { return (saved && saved[name]) || titleTag(name) || 'Other'; }
 
 // Latest scrape for a contest (admin) — used by the dashboard students table.
+const contestDashCache = new Map();
+const CONTEST_DASH_TTL_MS = 20000;
+
 app.get('/api/contest-dashboard/:contestId', requireAdmin, async (req, res) => {
   try {
-    const contest = await db.getContest(req.params.contestId);
+    const contestId = req.params.contestId;
+    const hit = contestDashCache.get(contestId);
+    if (hit && Date.now() - hit.at < CONTEST_DASH_TTL_MS) {
+      return res.json(hit.data);
+    }
+    const contest = await db.getContest(contestId);
     if (!contest) return res.status(404).json({ error: 'Course not found.' });
     const [dash, topics, categories, students] = await Promise.all([
       contest.slug ? cachedLatestScrape(contest.slug) : null,
@@ -760,7 +768,9 @@ app.get('/api/contest-dashboard/:contestId', requireAdmin, async (req, res) => {
       contest.slug ? db.getQuestionCategories(contest.slug) : {},
       db.listStudentsForContest(contest.id),
     ]);
-    res.json({ contest, college: contest.college, dashboard: dash, topics, categories, students });
+    const payload = { contest, college: contest.college, dashboard: dash, topics, categories, students };
+    contestDashCache.set(contestId, { at: Date.now(), data: payload });
+    res.json(payload);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
